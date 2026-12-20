@@ -389,15 +389,15 @@
     /* =========================================================================
        1. CONFIGURATION, CONSTANTS & TARGET TIMESTAMP
        ========================================================================= */
-    // Paste your deployed Google Apps Script Web App URL (/exec) here for automatic live sync on all devices
-    const DEFAULT_CLOUD_SYNC_URL = "";
+    // Hardcoded Google Apps Script Web App URL (/exec) for automatic live sync on all devices
+    const DEFAULT_CLOUD_SYNC_URL = "https://script.google.com/macros/s/AKfycbwVljpPsWkLEHiU9TZWPPYZ3Mo7cn4FjL6Afi3Qf_BQEl5uOqlkoS3xDHLzPdXw_Q/exec";
 
     // Strictly Dec 21, 2026 at 12:00:00 AM IST (+05:30)
     const TARGET_BIRTHDAY_MS = new Date("2026-12-21T00:00:00+05:30").getTime();
 
     const STORAGE_CONFIG_KEY = "maithili_bday_config_v2";
     const STORAGE_ANSWERS_KEY = "maithili_bday_answers_v2";
-    const STORAGE_SYNC_URL_KEY = "maithili_bday_sync_url_v2";
+    const STORAGE_SYNC_URL_KEY = "maithili_bday_sync_url_v3";
 
     // Default inline SVG placeholders for Jumble Photos (replaced once you upload real photos)
     function makePlaceholderSvg(label, accent) {
@@ -562,12 +562,13 @@
 
     function resolveSyncUrl() {
       const params = new URLSearchParams(window.location.search);
-      const fromUrl = params.get("sync");
+      const fromUrl = (params.get("sync") || "").trim();
       if (fromUrl) {
         try { localStorage.setItem(STORAGE_SYNC_URL_KEY, fromUrl); } catch (e) {}
         return fromUrl;
       }
-      return localStorage.getItem(STORAGE_SYNC_URL_KEY) || DEFAULT_CLOUD_SYNC_URL || "";
+      const saved = (localStorage.getItem(STORAGE_SYNC_URL_KEY) || "").trim();
+      return saved || DEFAULT_CLOUD_SYNC_URL || "";
     }
 
     function getActiveSlides() {
