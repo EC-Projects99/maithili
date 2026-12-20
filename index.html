@@ -324,9 +324,9 @@
     </footer>
   </div>
 
-  <!-- Toast Notification (Used only for Admin / Answer confirmations) -->
+  <!-- Toast Notification -->
   <div id="toastBox" class="fixed top-6 left-1/2 -translate-x-1/2 z-[130] pointer-events-none opacity-0 transition-all duration-300 transform -translate-y-2">
-    <div id="toastText" class="px-4 py-2 rounded-full text-xs font-medium bg-rose-950/95 border border-rose-500/40 text-rose-100 shadow-[0_10px_30px_rgba(0,0,0,0.65)] backdrop-blur-md"></div>
+    <div id="toastText" class="px-4 py-2 rounded-full text-xs font-medium bg-rose-950/95 border border-rose-500/40 text-rose-100 shadow-[0_10px_30px_rgba(0,0,0,0.65)] backdrop-blur-md whitespace-nowrap"></div>
   </div>
 
   <!-- Hidden Admin Passcode Modal (2211) -->
@@ -367,7 +367,7 @@
         <p class="text-[11px] text-rose-300/70">Admin Panel • Live Editor</p>
       </div>
       <div class="flex items-center gap-2">
-        <button onclick="saveAndApplyAdmin()" class="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-rose-700 to-rose-600 text-white text-xs font-semibold shadow-lg shadow-rose-900/50 active:scale-95 transition">Save & Sync</button>
+        <button id="adminSaveSyncBtn" onclick="saveAndApplyAdmin()" class="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-rose-700 to-rose-600 text-white text-xs font-semibold shadow-lg shadow-rose-900/50 active:scale-95 transition">Save & Sync</button>
         <button onclick="closeAdminPanel()" class="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 text-rose-200 flex items-center justify-center">✕</button>
       </div>
     </div>
@@ -389,7 +389,7 @@
     /* =========================================================================
        1. CONFIGURATION, CONSTANTS & TARGET TIMESTAMP
        ========================================================================= */
-    // Paste your deployed Google Apps Script Web App URL (/exec) here for automatic live sync
+    // Paste your deployed Google Apps Script Web App URL (/exec) here for automatic live sync on all devices
     const DEFAULT_CLOUD_SYNC_URL = "";
 
     // Strictly Dec 21, 2026 at 12:00:00 AM IST (+05:30)
@@ -426,6 +426,7 @@
       openingTitle: "Happy Birthday Maithili!!",
       openingSubtitle: "Tap to open your birthday surprise",
       unlockCode: "220711",
+      typingSoundStyle: "creamy", // "creamy" | "ios" | "typewriter"
       skipTimerPreview: false,
       showCakeSlide: true,
       showLetterSlide: true,
@@ -479,18 +480,21 @@
     let appConfig = loadConfig();
     let appAnswers = loadAnswers();
     let cloudSyncUrl = resolveSyncUrl();
+    let initialSyncPromise = null;
 
     // App phase: 'countdown' | 'gate' | 'experience'
     let appPhase = "countdown";
     let currentSlideIndex = 0;
-    let hasPlayedJumbleOnce = false; // Ensures Candy Crush photo jumble plays ONLY ONCE (Slide 1 -> Slide 2)
+    let hasPlayedJumbleOnce = false; // Plays ONCE on Slide 1 -> Slide 2 (resets on Replay / Redo)
     let isJumblePlaying = false;
 
     // Gate 6-digit input
     let gateCodeInput = "";
 
-    // Audio context (silently unlocked on first user interaction)
+    // Audio engine state
     let audioCtx = null;
+    let masterAudioBus = null;
+    let clickNoiseBuffer = null;
 
     // Timers
     let countdownInterval = null;
@@ -517,6 +521,7 @@
     let currentAdminTab = "general";
     let editingCardIndex = null;
     let cardFormDraft = null;
+    let isAdminOpen = false;
 
     function loadConfig() {
       try {
@@ -538,7 +543,7 @@
       try {
         localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(appConfig));
       } catch (e) {
-        showToast("Local storage full — connect 5TB Google Drive for full-res photos!");
+        showToast("Local storage full — sync photos to 5TB Google Drive!");
       }
     }
 
@@ -565,7 +570,6 @@
       return localStorage.getItem(STORAGE_SYNC_URL_KEY) || DEFAULT_CLOUD_SYNC_URL || "";
     }
 
-    // Build ordered list of active slides (allows removing ANY slide from Admin)
     function getActiveSlides() {
       const slides = [{ kind: "opening" }];
       if (appConfig.showCakeSlide !== false) slides.push({ kind: "cake" });
@@ -578,13 +582,147 @@
     }
 
     /* =========================================================================
-       3. SILENT WEB AUDIO API ENGINE (AUTO-UNLOCKS ON FIRST INTERACTION)
+       3. GOOGLE DRIVE PHOTO HELPERS (RESILIENT LOADING + PRELOADING + RESIZING)
+       ========================================================================= */
+    function isLocalBase64Photo(url) {
+      return typeof url === "string" && url.startsWith("data:image/") && !url.startsWith("data:image/svg+xml");
+    }
+
+    function isPlaceholderPhoto(url) {
+      return typeof url === "string" && url.startsWith("data:image/svg+xml");
+    }
+
+    function isSyncedCloudPhoto(url) {
+      return typeof url === "string" && /^https?:\/\//i.test(url);
+    }
+
+    function extractDriveFileId(url) {
+      if (typeof url !== "string") return null;
+      let m = url.match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/);
+      if (m) return m[1];
+      m = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+      if (m) return m[1];
+      m = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (m) return m[1];
+      return null;
+    }
+
+    function normalizeDisplayPhotoUrl(url) {
+      if (!url) return DEFAULT_POLAROID_SVG;
+      const driveId = extractDriveFileId(url);
+      if (driveId) {
+        return `https://lh3.googleusercontent.com/d/${driveId}=w1400`;
+      }
+      return url;
+    }
+
+    // Automatic fallback chain if a Google Drive image endpoint hiccups on mobile Safari/Chrome
+    window.handleSyncedImageError = function (imgEl) {
+      const origUrl = imgEl.getAttribute("data-orig-src") || imgEl.src;
+      const attempt = parseInt(imgEl.getAttribute("data-retry") || "0", 10);
+      const driveId = extractDriveFileId(origUrl);
+
+      if (driveId && attempt === 0) {
+        imgEl.setAttribute("data-retry", "1");
+        imgEl.src = `https://drive.google.com/thumbnail?id=${driveId}&sz=w1400`;
+        return;
+      }
+      if (driveId && attempt === 1) {
+        imgEl.setAttribute("data-retry", "2");
+        imgEl.src = `https://drive.google.com/uc?export=view&id=${driveId}`;
+        return;
+      }
+      imgEl.onerror = null;
+      imgEl.src = DEFAULT_POLAROID_SVG;
+    };
+
+    function preloadAppPhotos() {
+      const urls = [];
+      (appConfig.jumblePhotos || []).forEach(p => {
+        if (p && p.url && !isPlaceholderPhoto(p.url)) urls.push(normalizeDisplayPhotoUrl(p.url));
+      });
+      (appConfig.cards || []).forEach(c => {
+        if (c && c.type === "photo" && c.imageUrl && !isPlaceholderPhoto(c.imageUrl)) {
+          urls.push(normalizeDisplayPhotoUrl(c.imageUrl));
+        }
+      });
+      urls.forEach(u => {
+        const img = new Image();
+        img.referrerPolicy = "no-referrer";
+        img.src = u;
+      });
+    }
+
+    // Optimizes massive camera photos (e.g. 8MB iPhone shots -> crisp 1440px ~300KB JPEG) for reliable Drive upload
+    function optimizeImageFileToBase64(file, maxDim = 1440, quality = 0.88) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          const rawDataUrl = ev.target.result;
+          if (!file.type || !file.type.startsWith("image/") || file.type === "image/gif" || file.type === "image/svg+xml") {
+            resolve({ dataUrl: rawDataUrl, mimeType: file.type || "image/jpeg" });
+            return;
+          }
+          const img = new Image();
+          img.onload = () => {
+            try {
+              let w = img.naturalWidth || img.width;
+              let h = img.naturalHeight || img.height;
+              if (w > maxDim || h > maxDim) {
+                if (w >= h) {
+                  h = Math.round((h * maxDim) / w);
+                  w = maxDim;
+                } else {
+                  w = Math.round((w * maxDim) / h);
+                  h = maxDim;
+                }
+              }
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              ctx.drawImage(img, 0, 0, w, h);
+              const outMime = "image/jpeg";
+              const outDataUrl = canvas.toDataURL(outMime, quality);
+              resolve({ dataUrl: outDataUrl, mimeType: outMime });
+            } catch (e) {
+              resolve({ dataUrl: rawDataUrl, mimeType: file.type || "image/jpeg" });
+            }
+          };
+          img.onerror = () => resolve({ dataUrl: rawDataUrl, mimeType: file.type || "image/jpeg" });
+          img.src = rawDataUrl;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    /* =========================================================================
+       4. STUDIO WEB AUDIO ENGINE (CLEAR EDIT-STYLE KEYBOARD SOUNDS + FX)
        ========================================================================= */
     function initAudioSilently() {
       try {
         if (!audioCtx) {
           const AC = window.AudioContext || window.webkitAudioContext;
-          if (AC) audioCtx = new AC();
+          if (AC) {
+            audioCtx = new AC();
+            // Soft master compressor keeps rapid edit typing punchy, clear, and distortion-free
+            const comp = audioCtx.createDynamicsCompressor();
+            comp.threshold.setValueAtTime(-16, audioCtx.currentTime);
+            comp.knee.setValueAtTime(14, audioCtx.currentTime);
+            comp.ratio.setValueAtTime(3.5, audioCtx.currentTime);
+            comp.attack.setValueAtTime(0.002, audioCtx.currentTime);
+            comp.release.setValueAtTime(0.06, audioCtx.currentTime);
+            comp.connect(audioCtx.destination);
+            masterAudioBus = comp;
+
+            // Pre-build a super short 6ms dry micro-impulse buffer (zero static hiss)
+            const len = Math.max(1, Math.floor(audioCtx.sampleRate * 0.006));
+            clickNoiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+            const ch = clickNoiseBuffer.getChannelData(0);
+            for (let i = 0; i < len; i++) {
+              ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2);
+            }
+          }
         }
         if (audioCtx && audioCtx.state === "suspended") {
           audioCtx.resume().catch(() => {});
@@ -592,14 +730,18 @@
       } catch (e) {}
     }
 
-    // Attach global silent unlock listeners (NO on-screen sound button or prompt)
     ["pointerdown", "touchstart", "click", "keydown"].forEach(evt => {
       document.addEventListener(evt, initAudioSilently, { passive: true });
     });
 
+    function getAudioOut() {
+      return masterAudioBus || (audioCtx && audioCtx.destination);
+    }
+
     // Subtle crisp wristwatch tick sound for every second of countdown
     function playWristwatchTick() {
       if (!audioCtx || audioCtx.state !== "running") return;
+      const out = getAudioOut();
       const now = audioCtx.currentTime;
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
@@ -608,11 +750,11 @@
       osc.frequency.exponentialRampToValueAtTime(600, now + 0.018);
 
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.075, now + 0.002);
+      gain.gain.linearRampToValueAtTime(0.08, now + 0.002);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
 
       osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      gain.connect(out);
       osc.start(now);
       osc.stop(now + 0.025);
     }
@@ -621,6 +763,7 @@
     function playCandleClickSound() {
       initAudioSilently();
       if (!audioCtx || audioCtx.state !== "running") return;
+      const out = getAudioOut();
       const now = audioCtx.currentTime;
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
@@ -633,69 +776,189 @@
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
 
       osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      gain.connect(out);
       osc.start(now);
       osc.stop(now + 0.06);
     }
 
-    // Realistic synthesized mechanical/laptop keyboard typing sound
-    function playKeyboardTypeSound(char) {
+    // Studio-clean edit keyboard typing SFX (3 selectable styles, default: Creamy Edit Thock)
+    function playKeyboardTypeSound(char, forcedStyle = null) {
       if (!audioCtx || audioCtx.state !== "running") return;
       if (char === "\n" || char === "\r") return;
+      const out = getAudioOut();
       const now = audioCtx.currentTime;
+      const style = forcedStyle || appConfig.typingSoundStyle || "creamy";
       const isSpace = char === " ";
+      const isPunct = /[.,!?;:—\-]/.test(char);
+      const v = 0.93 + Math.random() * 0.14; // Subtle natural per-key pitch variation
 
-      // 1. Short crisp bandpass-filtered noise burst (keycap click)
-      const dur = isSpace ? 0.042 : (0.022 + Math.random() * 0.012);
-      const bufSize = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
-      const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
-      const data = buf.getChannelData(0);
-      for (let i = 0; i < bufSize; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / bufSize, 2.1);
+      if (style === "ios") {
+        // Style 2: Ultra-crisp iPhone / MacBook Aesthetic Edit Click
+        const osc = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime((isSpace ? 980 : 1750) * v, now);
+        osc.frequency.exponentialRampToValueAtTime((isSpace ? 320 : 580) * v, now + 0.011);
+
+        g.gain.setValueAtTime(0.001, now);
+        g.gain.linearRampToValueAtTime(isSpace ? 0.28 : 0.24, now + 0.001);
+        g.gain.exponentialRampToValueAtTime(0.0008, now + 0.014);
+        osc.connect(g);
+        g.connect(out);
+        osc.start(now);
+        osc.stop(now + 0.016);
+
+        if (clickNoiseBuffer) {
+          const n = audioCtx.createBufferSource();
+          n.buffer = clickNoiseBuffer;
+          const hp = audioCtx.createBiquadFilter();
+          hp.type = "highpass";
+          hp.frequency.setValueAtTime(isSpace ? 2200 : 3400, now);
+          const ng = audioCtx.createGain();
+          ng.gain.setValueAtTime(0.14, now);
+          ng.gain.exponentialRampToValueAtTime(0.0008, now + 0.005);
+          n.connect(hp);
+          hp.connect(ng);
+          ng.connect(out);
+          n.start(now);
+        }
+        return;
       }
-      const noise = audioCtx.createBufferSource();
-      noise.buffer = buf;
 
-      const filter = audioCtx.createBiquadFilter();
-      filter.type = "bandpass";
-      filter.frequency.setValueAtTime(
-        isSpace ? (650 + Math.random() * 140) : (1800 + Math.random() * 1100),
-        now
-      );
-      filter.Q.value = isSpace ? 1.4 : 2.2;
+      if (style === "typewriter") {
+        // Style 3: Clean Retro Typewriter Strike (sharp mechanical pop + wooden body)
+        const osc1 = audioCtx.createOscillator();
+        const g1 = audioCtx.createGain();
+        osc1.type = "triangle";
+        osc1.frequency.setValueAtTime((isSpace ? 820 : 2400) * v, now);
+        osc1.frequency.exponentialRampToValueAtTime((isSpace ? 240 : 620) * v, now + 0.014);
+        g1.gain.setValueAtTime(0.001, now);
+        g1.gain.linearRampToValueAtTime(0.24, now + 0.001);
+        g1.gain.exponentialRampToValueAtTime(0.0008, now + 0.018);
+        osc1.connect(g1);
+        g1.connect(out);
+        osc1.start(now);
+        osc1.stop(now + 0.02);
 
-      const nGain = audioCtx.createGain();
-      nGain.gain.setValueAtTime(isSpace ? 0.08 : (0.06 + Math.random() * 0.045), now);
-      nGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+        const body = audioCtx.createOscillator();
+        const bg = audioCtx.createGain();
+        body.type = "sine";
+        body.frequency.setValueAtTime((isSpace ? 180 : 340) * v, now);
+        body.frequency.exponentialRampToValueAtTime(95, now + 0.022);
+        bg.gain.setValueAtTime(0.001, now);
+        bg.gain.linearRampToValueAtTime(0.22, now + 0.0015);
+        bg.gain.exponentialRampToValueAtTime(0.0008, now + 0.026);
+        body.connect(bg);
+        bg.connect(out);
+        body.start(now);
+        body.stop(now + 0.028);
 
-      noise.connect(filter);
-      filter.connect(nGain);
-      nGain.connect(audioCtx.destination);
-      noise.start(now);
+        if (clickNoiseBuffer) {
+          const n = audioCtx.createBufferSource();
+          n.buffer = clickNoiseBuffer;
+          const bp = audioCtx.createBiquadFilter();
+          bp.type = "bandpass";
+          bp.frequency.setValueAtTime(3800 * v, now);
+          bp.Q.value = 1.8;
+          const ng = audioCtx.createGain();
+          ng.gain.setValueAtTime(0.22, now);
+          ng.gain.exponentialRampToValueAtTime(0.0008, now + 0.006);
+          n.connect(bp);
+          bp.connect(ng);
+          ng.connect(out);
+          n.start(now);
+        }
+        return;
+      }
 
-      // 2. Subtle woody bottom-out thump transient
-      const osc = audioCtx.createOscillator();
-      const oGain = audioCtx.createGain();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(
-        isSpace ? (145 + Math.random() * 25) : (260 + Math.random() * 90),
-        now
-      );
-      osc.frequency.exponentialRampToValueAtTime(isSpace ? 68 : 95, now + 0.028);
+      // DEFAULT ("creamy"): Viral CapCut / Reels Creamy Mechanical Thock (crystal clear, zero static)
+      // 1. Marbly PBT keycap "tock" resonance
+      const keycap = audioCtx.createOscillator();
+      const keycapGain = audioCtx.createGain();
+      keycap.type = "sine";
+      const kStart = (isSpace ? 680 : (isPunct ? 1420 : 1260)) * v;
+      const kEnd = (isSpace ? 215 : 410) * v;
+      keycap.frequency.setValueAtTime(kStart, now);
+      keycap.frequency.exponentialRampToValueAtTime(kEnd, now + 0.015);
 
-      oGain.gain.setValueAtTime(isSpace ? 0.095 : (0.045 + Math.random() * 0.02), now);
-      oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.032);
+      keycapGain.gain.setValueAtTime(0.001, now);
+      keycapGain.gain.linearRampToValueAtTime(isSpace ? 0.28 : 0.24, now + 0.0015);
+      keycapGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.022);
 
-      osc.connect(oGain);
-      oGain.connect(audioCtx.destination);
-      osc.start(now);
-      osc.stop(now + 0.035);
+      keycap.connect(keycapGain);
+      keycapGain.connect(out);
+      keycap.start(now);
+      keycap.stop(now + 0.025);
+
+      // 2. Crisp tactile harmonic snap (adds studio clarity without harshness)
+      const snap = audioCtx.createOscillator();
+      const snapGain = audioCtx.createGain();
+      snap.type = "triangle";
+      snap.frequency.setValueAtTime((isSpace ? 1950 : 3300) * v, now);
+      snap.frequency.exponentialRampToValueAtTime((isSpace ? 820 : 1350) * v, now + 0.006);
+
+      snapGain.gain.setValueAtTime(0.001, now);
+      snapGain.gain.linearRampToValueAtTime(isSpace ? 0.1 : 0.13, now + 0.0008);
+      snapGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.009);
+
+      snap.connect(snapGain);
+      snapGain.connect(out);
+      snap.start(now);
+      snap.stop(now + 0.011);
+
+      // 3. Lubed switch bottom-out warm "thock" punch
+      const thock = audioCtx.createOscillator();
+      const thockGain = audioCtx.createGain();
+      thock.type = "sine";
+      thock.frequency.setValueAtTime((isSpace ? 195 : 290) * v, now);
+      thock.frequency.exponentialRampToValueAtTime((isSpace ? 68 : 108) * v, now + 0.028);
+
+      thockGain.gain.setValueAtTime(0.001, now);
+      thockGain.gain.linearRampToValueAtTime(isSpace ? 0.36 : 0.24, now + 0.002);
+      thockGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.036);
+
+      thock.connect(thockGain);
+      thockGain.connect(out);
+      thock.start(now);
+      thock.stop(now + 0.04);
+
+      // 4. Micro dry tactile impulse (4ms highpass — crystal clear attack, zero hiss)
+      if (clickNoiseBuffer) {
+        const n = audioCtx.createBufferSource();
+        n.buffer = clickNoiseBuffer;
+        const hp = audioCtx.createBiquadFilter();
+        hp.type = "highpass";
+        hp.frequency.setValueAtTime(isSpace ? 2200 : 3100, now);
+        const ng = audioCtx.createGain();
+        ng.gain.setValueAtTime(isSpace ? 0.09 : 0.11, now);
+        ng.gain.exponentialRampToValueAtTime(0.0008, now + 0.0045);
+        n.connect(hp);
+        hp.connect(ng);
+        ng.connect(out);
+        n.start(now);
+      }
+    }
+
+    function previewTypingSoundFromAdmin() {
+      initAudioSilently();
+      const sel = document.getElementById("admTypingStyle");
+      const style = sel ? sel.value : (appConfig.typingSoundStyle || "creamy");
+      const sample = "Happy bday! ";
+      let i = 0;
+      const tick = () => {
+        if (i >= sample.length) return;
+        playKeyboardTypeSound(sample[i], style);
+        i++;
+        setTimeout(tick, 52 + Math.random() * 24);
+      };
+      tick();
     }
 
     // Candy Crush-style cascading pop + combo chime
     function playCandyPopSound(comboIndex = 0) {
       initAudioSilently();
       if (!audioCtx || audioCtx.state !== "running") return;
+      const out = getAudioOut();
       const now = audioCtx.currentTime;
       const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66];
       const baseFreq = scale[comboIndex % scale.length];
@@ -712,7 +975,7 @@
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
 
       osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      gain.connect(out);
       osc.start(now);
       osc.stop(now + 0.24);
     }
@@ -721,6 +984,7 @@
     function playCandySwooshSound() {
       initAudioSilently();
       if (!audioCtx || audioCtx.state !== "running") return;
+      const out = getAudioOut();
       const now = audioCtx.currentTime;
       const duration = 0.28;
       const bufferSize = Math.floor(audioCtx.sampleRate * duration);
@@ -745,7 +1009,7 @@
 
       noise.connect(filter);
       filter.connect(gain);
-      gain.connect(audioCtx.destination);
+      gain.connect(out);
       noise.start(now);
     }
 
@@ -753,6 +1017,7 @@
     function playBlowPuffSound() {
       initAudioSilently();
       if (!audioCtx || audioCtx.state !== "running") return;
+      const out = getAudioOut();
       const now = audioCtx.currentTime;
       const duration = 0.16;
       const bufferSize = Math.floor(audioCtx.sampleRate * duration);
@@ -777,7 +1042,7 @@
 
       noise.connect(filter);
       filter.connect(gain);
-      gain.connect(audioCtx.destination);
+      gain.connect(out);
       noise.start(now);
     }
 
@@ -785,6 +1050,7 @@
     function playCelebrationChime() {
       initAudioSilently();
       if (!audioCtx || audioCtx.state !== "running") return;
+      const out = getAudioOut();
       const notes = [523.25, 659.25, 783.99, 1046.5];
       notes.forEach((freq, idx) => {
         const now = audioCtx.currentTime + idx * 0.085;
@@ -796,14 +1062,14 @@
         gain.gain.linearRampToValueAtTime(0.11, now + 0.03);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
         osc.connect(gain);
-        gain.connect(audioCtx.destination);
+        gain.connect(out);
         osc.start(now);
         osc.stop(now + 0.76);
       });
     }
 
     /* =========================================================================
-       4. BACKGROUND MOTION GRAPHICS CANVAS (CRIMSON EMBERS & GOLD STARLIGHT)
+       5. BACKGROUND MOTION GRAPHICS CANVAS (CRIMSON EMBERS & GOLD STARLIGHT)
        ========================================================================= */
     const bgCanvas = document.getElementById("bgCanvas");
     const bgCtx = bgCanvas.getContext("2d");
@@ -910,7 +1176,7 @@
     }
 
     /* =========================================================================
-       5. SCREEN ROUTER (COUNTDOWN -> 6-DIGIT GATE -> EXPERIENCE)
+       6. SCREEN ROUTER (COUNTDOWN -> 6-DIGIT GATE -> EXPERIENCE)
        ========================================================================= */
     function clearAllTimers() {
       if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
@@ -942,7 +1208,7 @@
       }
     }
 
-    /* --- SCREEN 0A: COUNTDOWN TIMER (HH : MM : SS, NO "IST", NO "TAP FOR SOUND") --- */
+    /* --- SCREEN 0A: COUNTDOWN TIMER --- */
     function renderCountdownScreen(stage) {
       const wrap = document.createElement("div");
       wrap.className = "slide-enter w-full h-full flex flex-col items-center justify-center text-center select-none px-2";
@@ -1030,14 +1296,12 @@
           <p class="text-[11px] uppercase tracking-[0.24em] text-amber-200/80 mb-1">It's Time</p>
           <h2 class="font-serif-luxury italic text-2xl text-white glow-text mb-5">Enter 6-Digit Code</h2>
 
-          <!-- 6 Digit Glass Boxes -->
           <div id="gateDigitBoxes" class="grid grid-cols-6 gap-2 mb-6">
             ${Array(6).fill(0).map((_, i) => `
               <div id="gateBox-${i}" class="h-12 rounded-xl bg-black/50 border border-rose-400/30 flex items-center justify-center text-lg font-bold text-white transition-all"></div>
             `).join("")}
           </div>
 
-          <!-- Custom Mobile Numeric Keypad -->
           <div class="grid grid-cols-3 gap-2.5">
             ${["1","2","3","4","5","6","7","8","9"].map(d => `
               <button onclick="enterGateDigit('${d}')" class="h-12 rounded-2xl bg-white/5 hover:bg-rose-900/40 active:scale-95 text-lg font-semibold text-white border border-white/10 transition">${d}</button>
@@ -1102,13 +1366,23 @@
     }
 
     /* =========================================================================
-       6. EXPERIENCE SLIDES & ONE-TIME CANDY CRUSH PHOTO JUMBLE
+       7. EXPERIENCE SLIDES & ONE-TIME CANDY CRUSH PHOTO JUMBLE
        ========================================================================= */
-    function nextSlide() {
+    async function nextSlide() {
       if (isJumblePlaying) return;
+
+      // Ensure latest synced photos from Google Drive finish loading before Slide 1 -> Slide 2 jumble
+      if (currentSlideIndex === 0 && initialSyncPromise) {
+        try {
+          await Promise.race([
+            initialSyncPromise,
+            new Promise(res => setTimeout(res, 2500))
+          ]);
+        } catch (e) {}
+      }
+
       const slides = getActiveSlides();
 
-      // Trigger One-Time Candy Crush Photo Jumble ONLY when leaving Slide 1 (index 0) -> Slide 2 (index 1)
       if (currentSlideIndex === 0 && slides.length > 1 && !hasPlayedJumbleOnce && appConfig.jumblePhotos && appConfig.jumblePhotos.length > 0) {
         hasPlayedJumbleOnce = true;
         playCandyCrushPhotoJumble(() => {
@@ -1126,7 +1400,7 @@
 
     function replaySurprise() {
       currentSlideIndex = 0;
-      hasPlayedJumbleOnce = false; // Allow Candy Crush photo jumble to play again on Redo!
+      hasPlayedJumbleOnce = false;
       revealedCardIds.clear();
       renderApp();
     }
@@ -1161,7 +1435,6 @@
         const card = document.createElement("div");
         card.className = "jumble-photo-card";
 
-        // Random jumbled coordinates & angles within mobile viewport
         const tx = Math.round((Math.random() - 0.5) * 190);
         const ty = Math.round((Math.random() - 0.5) * 280);
         const rot = Math.round((Math.random() - 0.5) * 34);
@@ -1177,9 +1450,10 @@
         card.style.setProperty("--brot", `${brot}deg`);
         card.style.zIndex = String(10 + idx);
 
+        const displayUrl = normalizeDisplayPhotoUrl(photo.url);
         card.innerHTML = `
           <div class="w-full aspect-square rounded-md overflow-hidden bg-[#140408]">
-            <img src="${photo.url}" alt="Memory" onerror="this.src='${DEFAULT_POLAROID_SVG}'" class="w-full h-full object-cover" />
+            <img src="${escapeAttr(displayUrl)}" data-orig-src="${escapeAttr(photo.url)}" referrerpolicy="no-referrer" alt="Memory" onerror="handleSyncedImageError(this)" class="w-full h-full object-cover" />
           </div>
           ${photo.caption ? `<p class="font-handwritten text-base text-center text-[#3a1218] mt-1 leading-none truncate">${escapeHtml(photo.caption)}</p>` : ""}
         `;
@@ -1187,7 +1461,6 @@
         overlay.appendChild(card);
         cardEls.push(card);
 
-        // Staggered Candy Crush bouncy drop-in with rising combo pop sounds
         setTimeout(() => {
           card.classList.add("jumble-drop");
           playCandyPopSound(idx);
@@ -1197,7 +1470,6 @@
 
       const dropFinishTime = photos.length * 140 + 1050;
 
-      // Candy Crush burst-away clearing transition
       setTimeout(() => {
         playCandySwooshSound();
         playCelebrationChime();
@@ -1210,7 +1482,6 @@
         });
       }, dropFinishTime);
 
-      // Complete transition directly into Slide 2
       setTimeout(() => {
         isJumblePlaying = false;
         onComplete();
@@ -1547,7 +1818,7 @@
             <span class="text-[11px] uppercase tracking-[0.22em] text-amber-200/80 font-medium">A Note For You</span>
             <span class="text-rose-400 text-sm">♥</span>
           </div>
-          <div class="min-h-[220px] max-h-[56dvh] overflow-y-auto custom-scroll pr-1">
+          <div id="letterScrollBox" class="min-h-[220px] max-h-[56dvh] overflow-y-auto custom-scroll pr-1">
             <p id="typedParagraph" class="text-[15px] sm:text-base leading-[1.78] text-rose-50/95 font-normal whitespace-pre-wrap"></p>
           </div>
           <div id="letterContinueRow" class="mt-5 pt-4 border-t border-white/10 flex items-center justify-between opacity-0 transition-opacity duration-500">
@@ -1562,6 +1833,7 @@
       stage.appendChild(wrap);
 
       const pEl = document.getElementById("typedParagraph");
+      const scrollBox = document.getElementById("letterScrollBox");
       const continueRow = document.getElementById("letterContinueRow");
       const letterCard = document.getElementById("letterCard");
 
@@ -1587,11 +1859,16 @@
         }
         charIndex++;
         pEl.innerHTML = `${escapeHtml(fullText.slice(0, charIndex))}<span class="typing-cursor"></span>`;
+        if (scrollBox) scrollBox.scrollTop = scrollBox.scrollHeight;
+
         const lastChar = fullText[charIndex - 1];
         playKeyboardTypeSound(lastChar);
-        let delay = 22 + Math.random() * 28;
-        if (lastChar === "." || lastChar === "!" || lastChar === "?") delay += 180;
+
+        // Clean rhythmic edit cadence so every keystroke lands crisp & clear
+        let delay = 36 + Math.random() * 26;
+        if (lastChar === "." || lastChar === "!" || lastChar === "?") delay += 185;
         else if (lastChar === "," || lastChar === "—") delay += 95;
+        else if (lastChar === " ") delay += 18;
         typingTimer = setTimeout(typeNextChar, delay);
       }
 
@@ -1700,12 +1977,13 @@
         stage.appendChild(wrap);
       }
       else if (card.type === "photo") {
-        const imgUrl = card.imageUrl || DEFAULT_POLAROID_SVG;
+        const rawUrl = card.imageUrl || DEFAULT_POLAROID_SVG;
+        const displayUrl = normalizeDisplayPhotoUrl(rawUrl);
         wrap.innerHTML = `
           <div class="w-full flex flex-col items-center">
             <div class="polaroid-card w-[86%] max-w-[300px] mb-7">
               <div class="w-full aspect-square bg-[#120608] rounded-sm overflow-hidden mb-3">
-                <img src="${imgUrl}" alt="Memory" onerror="this.src='${DEFAULT_POLAROID_SVG}'" class="w-full h-full object-cover" />
+                <img src="${escapeAttr(displayUrl)}" data-orig-src="${escapeAttr(rawUrl)}" referrerpolicy="no-referrer" alt="Memory" onerror="handleSyncedImageError(this)" class="w-full h-full object-cover" />
               </div>
               <p class="font-handwritten text-2xl text-center text-[#3a1218] leading-tight px-1">
                 ${escapeHtml(card.caption || "")}
@@ -1824,7 +2102,7 @@
     }
 
     /* =========================================================================
-       7. SECRET 10-TAP FOOTER & ADMIN PASSCODE (2211)
+       8. SECRET 10-TAP FOOTER & ADMIN PASSCODE (2211)
        ========================================================================= */
     function handleSecretFooterTap() {
       secretTapCount++;
@@ -1888,9 +2166,10 @@
     }
 
     /* =========================================================================
-       8. HIDDEN ADMIN STUDIO (5 TABS)
+       9. HIDDEN ADMIN STUDIO (5 TABS)
        ========================================================================= */
     function openAdminPanel() {
+      isAdminOpen = true;
       editingCardIndex = null;
       const overlay = document.getElementById("adminOverlay");
       overlay.classList.remove("hidden");
@@ -1899,6 +2178,7 @@
     }
 
     function closeAdminPanel() {
+      isAdminOpen = false;
       const overlay = document.getElementById("adminOverlay");
       overlay.classList.add("hidden");
       overlay.classList.remove("flex");
@@ -1928,6 +2208,7 @@
     }
 
     function renderAdminGeneralTab(container) {
+      const tStyle = appConfig.typingSoundStyle || "creamy";
       container.innerHTML = `
         <div class="glass-card rounded-2xl p-4 space-y-3.5">
           <div class="flex items-center justify-between p-2.5 rounded-xl bg-black/40 border border-white/10">
@@ -1946,6 +2227,18 @@
             <div>
               <label class="block text-[11px] uppercase tracking-wider text-rose-200/70 mb-1">Candles (3-12)</label>
               <input id="admCandleCount" type="number" min="3" max="12" value="${appConfig.candleCount}" class="w-full rounded-xl bg-black/50 border border-white/10 px-3 py-2 text-sm text-white focus:border-rose-400 focus:outline-none" />
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-[11px] uppercase tracking-wider text-rose-200/70 mb-1">Letter Typing Sound (Edit Style)</label>
+            <div class="flex gap-2">
+              <select id="admTypingStyle" class="flex-1 rounded-xl bg-black/70 border border-white/15 px-3 py-2 text-xs text-white focus:border-rose-400 focus:outline-none">
+                <option value="creamy" ${tStyle === "creamy" ? "selected" : ""}>Creamy Edit Thock (Reels / CapCut)</option>
+                <option value="ios" ${tStyle === "ios" ? "selected" : ""}>Crisp iPhone / Mac Click</option>
+                <option value="typewriter" ${tStyle === "typewriter" ? "selected" : ""}>Clean Retro Typewriter</option>
+              </select>
+              <button type="button" onclick="previewTypingSoundFromAdmin()" class="px-3.5 py-2 rounded-xl bg-rose-700/80 hover:bg-rose-600 text-white text-xs font-semibold shrink-0 active:scale-95 transition">🔊 Preview</button>
             </div>
           </div>
 
@@ -2012,6 +2305,8 @@
             <div class="glass-card rounded-2xl p-3.5 flex items-center justify-between gap-2">
               <div class="min-w-0 flex-1">
                 <span class="inline-block px-2 py-0.5 rounded-md bg-rose-500/20 border border-rose-400/30 text-[10px] text-amber-200 uppercase tracking-wider mb-1">${typeBadge[c.type] || c.type}</span>
+                ${c.type === "photo" && isSyncedCloudPhoto(c.imageUrl) ? `<span class="ml-1 inline-block px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 text-[9px]">☁️ Synced</span>` : ""}
+                ${c.type === "photo" && isLocalBase64Photo(c.imageUrl) ? `<span class="ml-1 inline-block px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-200 text-[9px]">📱 Local</span>` : ""}
                 <p class="text-xs text-white truncate">${escapeHtml(c.question || c.title || c.caption || c.body || "Untitled slide")}</p>
               </div>
               <div class="flex items-center gap-1 shrink-0">
@@ -2105,7 +2400,7 @@
       } else if (d.type === "photo") {
         fieldsHtml = `
           <div>
-            <label class="block text-[11px] text-rose-200/70 mb-1">Upload Full-Res Photo (Uploads to 5TB Drive if connected)</label>
+            <label class="block text-[11px] text-rose-200/70 mb-1">Upload Photo (Auto-syncs to 5TB Google Drive)</label>
             <input type="file" accept="image/*" onchange="handleCardPhotoUpload(event)" class="w-full text-xs text-rose-200 file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:bg-rose-700 file:text-white file:text-xs" />
             <p id="cardPhotoStatus" class="text-[11px] text-amber-200/80 mt-1"></p>
           </div>
@@ -2149,7 +2444,7 @@
           </div>
           ${fieldsHtml}
           <button onclick="saveCardEditorForm()" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-rose-700 to-rose-600 text-white text-xs font-semibold">
-            Save Slide
+            Save & Sync Slide
           </button>
         </div>
       `;
@@ -2158,7 +2453,7 @@
     function addMcqDraftOption() { cardFormDraft.options.push("New Option"); renderAdminTabContent(); }
     function removeMcqDraftOption(idx) { cardFormDraft.options.splice(idx, 1); renderAdminTabContent(); }
 
-    function saveCardEditorForm() {
+    async function saveCardEditorForm() {
       const d = cardFormDraft;
       if (d.type === "reveal") {
         d.question = document.getElementById("cfQuestion").value;
@@ -2182,9 +2477,8 @@
 
       editingCardIndex = null;
       saveConfigLocal();
-      pushConfigToCloud(true);
       renderAdminTabContent();
-      showToast("Slide saved ✓");
+      await pushConfigToCloud(false);
     }
 
     function moveCard(idx, dir) {
@@ -2194,6 +2488,7 @@
       appConfig.cards[idx] = appConfig.cards[target];
       appConfig.cards[target] = temp;
       saveConfigLocal();
+      pushConfigToCloud(true);
       renderAdminTabContent();
     }
 
@@ -2202,68 +2497,148 @@
       saveConfigLocal();
       pushConfigToCloud(true);
       renderAdminTabContent();
-      showToast("Slide removed");
+      showToast("Slide removed & synced");
     }
 
-    /* --- ADMIN TAB 3: JUMBLE PHOTOS MANAGER (SLIDE 1 -> SLIDE 2) --- */
+    /* --- ADMIN TAB 3: JUMBLE PHOTOS MANAGER (SYNCED TO 5TB GOOGLE DRIVE) --- */
     function renderAdminJumbleTab(container) {
       const photos = appConfig.jumblePhotos || [];
+      const syncedCount = photos.filter(p => isSyncedCloudPhoto(p.url)).length;
+      const localCount = photos.filter(p => isLocalBase64Photo(p.url)).length;
+      const placeholderCount = photos.filter(p => isPlaceholderPhoto(p.url)).length;
+
       container.innerHTML = `
         <div class="glass-card rounded-2xl p-4 space-y-3">
-          <div>
-            <h3 class="text-sm font-semibold text-white">Slide 1 → 2 Candy Crush Jumble Photos</h3>
-            <p class="text-[11px] text-rose-200/70">These photos appear ONCE in a jumbled Candy Crush transition between Opening & Slide 2.</p>
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-semibold text-white">Slide 1 → 2 Candy Crush Jumble Photos</h3>
+              <p class="text-[11px] text-rose-200/70">Auto-uploads to your 5TB Google Drive so Maithili sees every photo live.</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${cloudSyncUrl ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30' : 'bg-amber-500/20 text-amber-200 border border-amber-400/30'}">
+              ${cloudSyncUrl ? `${syncedCount} Synced` : "Drive Off"}
+            </span>
           </div>
+
           <input type="file" accept="image/*" multiple onchange="handleJumblePhotosUpload(event)" class="w-full text-xs text-rose-200 file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:bg-rose-700 file:text-white file:text-xs" />
-          <p id="jumbleUploadStatus" class="text-[11px] text-amber-200/85"></p>
+          <p id="jumbleUploadStatus" class="text-[11px] text-amber-200/90"></p>
+
+          <div class="flex flex-wrap gap-2">
+            <button onclick="manualSyncAllPhotosFromTab()" class="flex-1 py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-600 hover:to-teal-600 text-white text-[11px] font-semibold active:scale-95 transition">
+              ☁️ Sync All Photos to Drive${localCount > 0 ? ` (${localCount} pending)` : ""}
+            </button>
+            ${placeholderCount > 0 ? `
+              <button onclick="clearPlaceholderJumblePhotos()" class="py-2 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-rose-100 text-[11px] font-semibold active:scale-95 transition">
+                Clear Defaults
+              </button>
+            ` : ""}
+          </div>
         </div>
 
         <div class="grid grid-cols-2 gap-3">
-          ${photos.map((p, idx) => `
-            <div class="glass-card rounded-2xl p-2.5 flex flex-col gap-2">
-              <div class="w-full aspect-square rounded-xl overflow-hidden bg-black/60 relative">
-                <img src="${p.url}" onerror="this.src='${DEFAULT_POLAROID_SVG}'" class="w-full h-full object-cover" />
-                <button onclick="removeJumblePhoto(${idx})" class="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 text-rose-300 text-xs flex items-center justify-center">✕</button>
+          ${photos.map((p, idx) => {
+            const displayUrl = normalizeDisplayPhotoUrl(p.url);
+            const badge = isSyncedCloudPhoto(p.url)
+              ? `<span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-emerald-950/85 border border-emerald-400/40 text-[9px] text-emerald-300 font-semibold">☁️ Synced</span>`
+              : isLocalBase64Photo(p.url)
+                ? `<span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-amber-950/90 border border-amber-400/40 text-[9px] text-amber-200 font-semibold">📱 Local</span>`
+                : `<span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/75 border border-white/15 text-[9px] text-rose-200/80">Default</span>`;
+
+            return `
+              <div class="glass-card rounded-2xl p-2.5 flex flex-col gap-2">
+                <div class="w-full aspect-square rounded-xl overflow-hidden bg-black/60 relative">
+                  <img src="${escapeAttr(displayUrl)}" data-orig-src="${escapeAttr(p.url)}" referrerpolicy="no-referrer" onerror="handleSyncedImageError(this)" class="w-full h-full object-cover" />
+                  ${badge}
+                  <button onclick="removeJumblePhoto(${idx})" class="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 text-rose-300 text-xs flex items-center justify-center">✕</button>
+                </div>
+                <input type="text" value="${escapeAttr(p.caption || '')}" placeholder="Short caption..." onchange="updateJumbleCaption(${idx}, this.value)" class="w-full rounded-lg bg-black/50 border border-white/10 px-2 py-1 text-[11px] text-white" />
               </div>
-              <input type="text" value="${escapeAttr(p.caption || '')}" placeholder="Short caption..." onchange="updateJumbleCaption(${idx}, this.value)" class="w-full rounded-lg bg-black/50 border border-white/10 px-2 py-1 text-[11px] text-white" />
-            </div>
-          `).join("")}
+            `;
+          }).join("")}
         </div>
       `;
     }
 
-    async function uploadFileFullResOrLocal(file, statusEl) {
-      return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = async (e) => {
-          const dataUrl = e.target.result;
-          if (cloudSyncUrl) {
-            if (statusEl) statusEl.textContent = `Uploading ${file.name} in full resolution to 5TB Drive...`;
-            try {
-              const res = await fetch(cloudSyncUrl, {
-                method: "POST",
-                redirect: "follow",
-                headers: { "Content-Type": "text/plain;charset=utf-8" },
-                body: JSON.stringify({
-                  action: "upload_photo",
-                  filename: `maithili_${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, "")}`,
-                  base64: dataUrl.split(",")[1],
-                  mimeType: file.type || "image/jpeg"
-                })
-              });
-              const json = await res.json();
-              if (json && json.url) {
-                resolve(json.url);
-                return;
-              }
-            } catch (err) {
-              console.warn("Drive upload failed, falling back to local", err);
-            }
+    async function uploadBase64ToDrive(dataUrl, filename, mimeType) {
+      if (!cloudSyncUrl) return { ok: false, error: "Cloud Sync URL not configured" };
+      try {
+        const res = await fetch(cloudSyncUrl, {
+          method: "POST",
+          redirect: "follow",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({
+            action: "upload_photo",
+            filename: filename || `maithili_${Date.now()}.jpg`,
+            base64: dataUrl.split(",")[1],
+            mimeType: mimeType || "image/jpeg"
+          })
+        });
+        const json = await res.json();
+        if (json && json.ok && json.url) {
+          return { ok: true, url: json.url };
+        }
+        return { ok: false, error: (json && json.error) || "Invalid Drive response" };
+      } catch (err) {
+        return { ok: false, error: err.message || String(err) };
+      }
+    }
+
+    async function uploadFileToDriveOrLocal(file, statusEl, prefixMsg = "") {
+      if (statusEl) statusEl.textContent = `${prefixMsg}Optimizing ${file.name}...`;
+      const { dataUrl, mimeType } = await optimizeImageFileToBase64(file, 1440, 0.88);
+      if (cloudSyncUrl) {
+        if (statusEl) statusEl.textContent = `${prefixMsg}Uploading ${file.name} to 5TB Drive...`;
+        const cleanName = `maithili_${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, "")}`;
+        const up = await uploadBase64ToDrive(dataUrl, cleanName, mimeType);
+        if (up.ok && up.url) {
+          return { url: up.url, synced: true };
+        }
+        return { url: dataUrl, synced: false, error: up.error };
+      }
+      return { url: dataUrl, synced: false, error: "Connect Drive in Cloud Sync tab" };
+    }
+
+    // Auto-uploads ANY unsynced local photos in Jumble Photos & Polaroid Cards to Google Drive
+    async function syncAllLocalPhotosToDrive(onProgress) {
+      if (!cloudSyncUrl) return { uploaded: 0, failed: 0 };
+      let uploaded = 0;
+      let failed = 0;
+
+      const jumbleList = appConfig.jumblePhotos || [];
+      for (let i = 0; i < jumbleList.length; i++) {
+        const p = jumbleList[i];
+        if (p && isLocalBase64Photo(p.url)) {
+          if (onProgress) onProgress(`Uploading jumble photo ${i + 1}...`);
+          const mimeMatch = p.url.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+          const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+          const res = await uploadBase64ToDrive(p.url, `maithili_jumble_${Date.now()}_${i}.jpg`, mime);
+          if (res.ok && res.url) {
+            p.url = res.url;
+            uploaded++;
+          } else {
+            failed++;
           }
-          resolve(dataUrl);
-        };
-        reader.readAsDataURL(file);
-      });
+        }
+      }
+
+      const cardList = appConfig.cards || [];
+      for (let i = 0; i < cardList.length; i++) {
+        const c = cardList[i];
+        if (c && c.type === "photo" && isLocalBase64Photo(c.imageUrl)) {
+          if (onProgress) onProgress(`Uploading polaroid card photo...`);
+          const mimeMatch = c.imageUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+          const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+          const res = await uploadBase64ToDrive(c.imageUrl, `maithili_card_${Date.now()}_${i}.jpg`, mime);
+          if (res.ok && res.url) {
+            c.imageUrl = res.url;
+            uploaded++;
+          } else {
+            failed++;
+          }
+        }
+      }
+
+      if (uploaded > 0) saveConfigLocal();
+      return { uploaded, failed };
     }
 
     async function handleJumblePhotosUpload(event) {
@@ -2271,32 +2646,84 @@
       if (!files.length) return;
       const statusEl = document.getElementById("jumbleUploadStatus");
 
-      for (const file of files) {
-        const url = await uploadFileFullResOrLocal(file, statusEl);
-        appConfig.jumblePhotos.push({ id: "jp_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6), url, caption: "" });
+      let syncedCount = 0;
+      let localOnlyCount = 0;
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const prefix = `[${i + 1}/${files.length}] `;
+        const res = await uploadFileToDriveOrLocal(file, statusEl, prefix);
+        appConfig.jumblePhotos.push({
+          id: "jp_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+          url: res.url,
+          caption: ""
+        });
+        if (res.synced) syncedCount++;
+        else localOnlyCount++;
       }
-      if (statusEl) statusEl.textContent = "Photos added ✓";
+
+      saveConfigLocal();
+      if (cloudSyncUrl) {
+        if (statusEl) statusEl.textContent = "Saving photo list to 5TB Drive...";
+        await pushConfigToCloud(true);
+      }
+
+      preloadAppPhotos();
+      renderAdminTabContent();
+
+      if (localOnlyCount > 0 && !cloudSyncUrl) {
+        showToast(`Added ${files.length} locally — set Drive URL to sync`);
+      } else if (localOnlyCount > 0) {
+        showToast(`${syncedCount} synced, ${localOnlyCount} failed — tap Sync All`);
+      } else {
+        showToast(`All ${syncedCount} photos synced to 5TB Drive ✓`);
+      }
+    }
+
+    async function manualSyncAllPhotosFromTab() {
+      if (!cloudSyncUrl) {
+        showToast("Set your /exec URL in Cloud Sync tab first");
+        switchAdminTab("drive");
+        return;
+      }
+      const statusEl = document.getElementById("jumbleUploadStatus");
+      if (statusEl) statusEl.textContent = "Syncing all photos to 5TB Drive...";
+      const ok = await pushConfigToCloud(false, (msg) => {
+        if (statusEl) statusEl.textContent = msg;
+      });
+      renderAdminTabContent();
+      const postStatus = document.getElementById("jumbleUploadStatus");
+      if (postStatus) postStatus.textContent = ok ? "All photos synced to 5TB Drive ✓" : "Sync failed — run Test Cloud Sync";
+    }
+
+    function clearPlaceholderJumblePhotos() {
+      appConfig.jumblePhotos = (appConfig.jumblePhotos || []).filter(p => !isPlaceholderPhoto(p.url));
       saveConfigLocal();
       pushConfigToCloud(true);
       renderAdminTabContent();
-      showToast("Jumble photos updated ✓");
+      showToast("Default placeholders cleared ✓");
     }
 
     async function handleCardPhotoUpload(event) {
       const file = event.target.files[0];
       if (!file) return;
       const statusEl = document.getElementById("cardPhotoStatus");
-      const url = await uploadFileFullResOrLocal(file, statusEl);
-      cardFormDraft.imageUrl = url;
+      const res = await uploadFileToDriveOrLocal(file, statusEl);
+      cardFormDraft.imageUrl = res.url;
       const urlInput = document.getElementById("cfImageUrl");
-      if (urlInput) urlInput.value = url;
-      if (statusEl) statusEl.textContent = cloudSyncUrl ? "Uploaded to 5TB Drive ✓" : "Ready locally ✓";
+      if (urlInput) urlInput.value = res.url;
+      if (statusEl) {
+        statusEl.textContent = res.synced
+          ? "☁️ Uploaded & synced to 5TB Drive ✓"
+          : `📱 Saved locally (${res.error || "Drive not connected"})`;
+      }
     }
 
     function updateJumbleCaption(idx, val) {
       if (appConfig.jumblePhotos[idx]) {
         appConfig.jumblePhotos[idx].caption = val;
         saveConfigLocal();
+        pushConfigToCloud(true);
       }
     }
 
@@ -2305,6 +2732,7 @@
       saveConfigLocal();
       pushConfigToCloud(true);
       renderAdminTabContent();
+      showToast("Photo removed & synced");
     }
 
     /* --- ADMIN TAB 4: ANSWERS --- */
@@ -2369,7 +2797,7 @@
           <div id="syncDiagnosticBox">${syncTestResultHtml}</div>
 
           <div class="grid grid-cols-2 gap-2">
-            <button onclick="saveSyncUrlAndPush()" class="py-2 rounded-xl bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold">Push to Cloud</button>
+            <button onclick="saveSyncUrlAndPush()" class="py-2 rounded-xl bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold">Push All & Photos</button>
             <button onclick="saveSyncUrlAndPull()" class="py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold">Pull from Cloud</button>
           </div>
 
@@ -2389,21 +2817,25 @@
             <button onclick="copyAppsScriptCode()" class="px-3 py-1 rounded-lg bg-rose-700 text-white text-[11px] font-semibold">Copy Code.gs</button>
           </div>
           <p class="text-[10px] text-rose-200/70 leading-relaxed">
-            1. Open <span class="text-white">script.google.com</span> → New Project → paste Code.gs → Save.<br/>
-            2. Click <span class="text-white">Deploy → New deployment → Web app</span>.<br/>
-            3. Set <span class="text-white">Execute as: Me</span> and <span class="text-white">Who has access: Anyone</span>.<br/>
-            4. Copy the <span class="text-white">/exec</span> URL, paste it above, and tap <span class="text-emerald-300">Test Cloud Sync</span>.
+1. Open <span class="text-white">script.google.com</span> → New Project → paste Code.gs → Save.<br/>
+2. Click <span class="text-white">Deploy → New deployment → Web app</span>.<br/>
+3. Set <span class="text-white">Execute as: Me</span> and <span class="text-white">Who has access: Anyone</span>.<br/>
+4. Copy the <span class="text-white">/exec</span> URL, paste it above, and tap <span class="text-emerald-300">Test Cloud Sync</span>.
           </p>
           <pre class="text-[10px] bg-black/70 p-3 rounded-xl overflow-x-auto text-rose-100/85 border border-white/10 max-h-56">${escapeHtml(APPS_SCRIPT_TEMPLATE)}</pre>
         </div>
       `;
     }
 
-    function saveAndApplyAdmin() {
+    async function saveAndApplyAdmin() {
+      const btn = document.getElementById("adminSaveSyncBtn");
+      if (btn) btn.textContent = "Syncing...";
+
       if (currentAdminTab === "general") {
         appConfig.skipTimerPreview = document.getElementById("admSkipTimer").checked;
         appConfig.unlockCode = document.getElementById("admUnlockCode").value.trim() || "220711";
         appConfig.candleCount = Math.max(3, Math.min(12, parseInt(document.getElementById("admCandleCount").value, 10) || 7));
+        appConfig.typingSoundStyle = document.getElementById("admTypingStyle").value || "creamy";
         appConfig.showCakeSlide = document.getElementById("admShowCake").checked;
         appConfig.showLetterSlide = document.getElementById("admShowLetter").checked;
         appConfig.showFinaleSlide = document.getElementById("admShowFinale").checked;
@@ -2413,19 +2845,22 @@
         appConfig.mainParagraph = document.getElementById("admMainPara").value;
         appConfig.finaleMessage = document.getElementById("admFinaleMsg").value;
       } else if (currentAdminTab === "drive") {
-        const input = document.getElementById("admSyncUrl");
-        if (input) {
-          cloudSyncUrl = input.value.trim();
-          localStorage.setItem(STORAGE_SYNC_URL_KEY, cloudSyncUrl);
-        }
+        readAndSaveSyncUrlInput();
       }
+
       saveConfigLocal();
-      pushConfigToCloud(true);
-      showToast("Saved & synced ✓");
+      if (cloudSyncUrl) {
+        const ok = await pushConfigToCloud(false);
+        if (ok && currentAdminTab === "jumble") renderAdminTabContent();
+      } else {
+        showToast("Saved locally ✓");
+      }
+
+      if (btn) btn.textContent = "Save & Sync";
     }
 
     /* =========================================================================
-       9. 5TB GOOGLE DRIVE LIVE SYNC ENGINE (CORS-SAFE, LOCKED STATE FILE)
+       10. 5TB GOOGLE DRIVE LIVE SYNC ENGINE (PHOTOS + CONFIG + ANSWERS)
        ========================================================================= */
     function readAndSaveSyncUrlInput() {
       const input = document.getElementById("admSyncUrl");
@@ -2454,14 +2889,12 @@
       box.innerHTML = `<div class="p-3 rounded-xl bg-black/50 border border-white/10 text-[11px] text-amber-200">Running 2-step live diagnostic (GET + POST)...</div>`;
 
       try {
-        // Step 1: GET ping
         const t0 = performance.now();
         const getRes = await fetch(`${url}?action=ping&t=${Date.now()}`, { redirect: "follow" });
         const getJson = await getRes.json();
         const getMs = Math.round(performance.now() - t0);
         if (!getJson || !getJson.ok) throw new Error("GET ping returned invalid JSON");
 
-        // Step 2: POST ping (CORS-safe text/plain;charset=utf-8)
         const t1 = performance.now();
         const postRes = await fetch(url, {
           method: "POST",
@@ -2493,9 +2926,14 @@
       }
     }
 
-    async function pushConfigToCloud(silent = false) {
-      if (!cloudSyncUrl) return;
+    async function pushConfigToCloud(silent = false, onProgress = null) {
+      if (!cloudSyncUrl) return false;
       try {
+        // 1. Always upload any remaining local base64 photos to Drive first!
+        const photoSync = await syncAllLocalPhotosToDrive(onProgress);
+
+        // 2. Push lightweight config JSON (with live Drive photo URLs) to state file
+        if (onProgress) onProgress("Saving live state to 5TB Drive...");
         const res = await fetch(cloudSyncUrl, {
           method: "POST",
           redirect: "follow",
@@ -2505,33 +2943,64 @@
         const json = await res.json();
         if (json && json.ok) {
           lastSyncedLabel = new Date().toLocaleTimeString();
-          if (!silent) showToast("Pushed to 5TB Drive ✓");
+          preloadAppPhotos();
+          if (!silent) {
+            if (photoSync.failed > 0) {
+              showToast(`Saved, but ${photoSync.failed} photo(s) failed to upload`);
+            } else if (photoSync.uploaded > 0) {
+              showToast(`Synced ${photoSync.uploaded} photo(s) & settings ✓`);
+            } else {
+              showToast("Synced to 5TB Drive ✓");
+            }
+          }
+          return true;
         }
       } catch (e) {
         if (!silent) showToast("Sync failed — run Test Cloud Sync");
       }
+      return false;
     }
 
     async function pullConfigFromCloud(silent = false) {
-      if (!cloudSyncUrl) return;
+      if (!cloudSyncUrl) return false;
       try {
         const res = await fetch(`${cloudSyncUrl}?action=get&t=${Date.now()}`, { redirect: "follow" });
         const json = await res.json();
+        let configUpdated = false;
         if (json && json.config) {
-          appConfig = { ...DEFAULT_CONFIG, ...json.config };
+          appConfig = {
+            ...DEFAULT_CONFIG,
+            ...json.config,
+            cards: Array.isArray(json.config.cards) ? json.config.cards : DEFAULT_CONFIG.cards,
+            jumblePhotos: Array.isArray(json.config.jumblePhotos) ? json.config.jumblePhotos : DEFAULT_CONFIG.jumblePhotos
+          };
           saveConfigLocal();
           lastSyncedLabel = new Date().toLocaleTimeString();
+          configUpdated = true;
         }
         if (json && Array.isArray(json.answers)) {
           appAnswers = json.answers;
           saveAnswersLocal();
         }
+
+        // Preload every synced Drive photo into browser cache immediately
+        preloadAppPhotos();
+
         if (!silent) {
-          showToast("Pulled latest from Drive ✓");
+          showToast("Pulled latest photos & settings ✓");
           determineInitialPhase();
+        } else if (configUpdated && !isAdminOpen && !isJumblePlaying) {
+          // Silently update landing screens if synced cloud config arrived after initial render
+          if (appPhase === "countdown" || appPhase === "gate") {
+            determineInitialPhase();
+          } else if (appPhase === "experience" && currentSlideIndex === 0) {
+            renderApp();
+          }
         }
+        return true;
       } catch (e) {
         if (!silent) showToast("Could not pull from Drive");
+        return false;
       }
     }
 
@@ -2563,15 +3032,16 @@
       }
     }
 
-    function saveSyncUrlAndPush() {
+    async function saveSyncUrlAndPush() {
       readAndSaveSyncUrlInput();
-      pushConfigToCloud(false);
+      showToast("Syncing photos & settings...");
+      await pushConfigToCloud(false);
       renderAdminTabContent();
     }
 
-    function saveSyncUrlAndPull() {
+    async function saveSyncUrlAndPull() {
       readAndSaveSyncUrlInput();
-      pullConfigFromCloud(false);
+      await pullConfigFromCloud(false);
       renderAdminTabContent();
     }
 
@@ -2665,7 +3135,7 @@ function doPost(e) {
       const blob = Utilities.newBlob(bytes, data.mimeType || "image/jpeg", data.filename || ("photo_" + Date.now() + ".jpg"));
       const file = folder.createFile(blob);
       file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-      return jsonOut({ ok: true, url: "https://lh3.googleusercontent.com/d/" + file.getId() + "=s0" });
+      return jsonOut({ ok: true, fileId: file.getId(), url: "https://lh3.googleusercontent.com/d/" + file.getId() + "=w1400" });
     }
 
     return jsonOut({ ok: false, error: "Unknown action" });
@@ -2675,7 +3145,7 @@ function doPost(e) {
 }`;
 
     /* =========================================================================
-       10. UTILITIES & INITIALIZATION
+       11. UTILITIES & INITIALIZATION
        ========================================================================= */
     function escapeHtml(str) {
       return String(str || "")
@@ -2711,7 +3181,7 @@ function doPost(e) {
       toastTimer = setTimeout(() => {
         box.style.opacity = "0";
         box.style.transform = "translate(-50%, -8px)";
-      }, 2400);
+      }, 2600);
     }
 
     window.addEventListener("resize", () => {
@@ -2724,9 +3194,10 @@ function doPost(e) {
       initBgParticles();
       animateBgCanvas();
       determineInitialPhase();
+      preloadAppPhotos();
 
       if (cloudSyncUrl) {
-        pullConfigFromCloud(true);
+        initialSyncPromise = pullConfigFromCloud(true);
       }
     };
   </script>
