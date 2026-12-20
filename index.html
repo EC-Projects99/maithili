@@ -638,6 +638,60 @@
       osc.stop(now + 0.06);
     }
 
+    // Realistic synthesized mechanical/laptop keyboard typing sound
+    function playKeyboardTypeSound(char) {
+      if (!audioCtx || audioCtx.state !== "running") return;
+      if (char === "\n" || char === "\r") return;
+      const now = audioCtx.currentTime;
+      const isSpace = char === " ";
+
+      // 1. Short crisp bandpass-filtered noise burst (keycap click)
+      const dur = isSpace ? 0.042 : (0.022 + Math.random() * 0.012);
+      const bufSize = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+      const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / bufSize, 2.1);
+      }
+      const noise = audioCtx.createBufferSource();
+      noise.buffer = buf;
+
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.setValueAtTime(
+        isSpace ? (650 + Math.random() * 140) : (1800 + Math.random() * 1100),
+        now
+      );
+      filter.Q.value = isSpace ? 1.4 : 2.2;
+
+      const nGain = audioCtx.createGain();
+      nGain.gain.setValueAtTime(isSpace ? 0.08 : (0.06 + Math.random() * 0.045), now);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+      noise.connect(filter);
+      filter.connect(nGain);
+      nGain.connect(audioCtx.destination);
+      noise.start(now);
+
+      // 2. Subtle woody bottom-out thump transient
+      const osc = audioCtx.createOscillator();
+      const oGain = audioCtx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(
+        isSpace ? (145 + Math.random() * 25) : (260 + Math.random() * 90),
+        now
+      );
+      osc.frequency.exponentialRampToValueAtTime(isSpace ? 68 : 95, now + 0.028);
+
+      oGain.gain.setValueAtTime(isSpace ? 0.095 : (0.045 + Math.random() * 0.02), now);
+      oGain.gain.exponentialRampToValueAtTime(0.001, now + 0.032);
+
+      osc.connect(oGain);
+      oGain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.035);
+    }
+
     // Candy Crush-style cascading pop + combo chime
     function playCandyPopSound(comboIndex = 0) {
       initAudioSilently();
@@ -1072,6 +1126,7 @@
 
     function replaySurprise() {
       currentSlideIndex = 0;
+      hasPlayedJumbleOnce = false; // Allow Candy Crush photo jumble to play again on Redo!
       revealedCardIds.clear();
       renderApp();
     }
@@ -1533,6 +1588,7 @@
         charIndex++;
         pEl.innerHTML = `${escapeHtml(fullText.slice(0, charIndex))}<span class="typing-cursor"></span>`;
         const lastChar = fullText[charIndex - 1];
+        playKeyboardTypeSound(lastChar);
         let delay = 22 + Math.random() * 28;
         if (lastChar === "." || lastChar === "!" || lastChar === "?") delay += 180;
         else if (lastChar === "," || lastChar === "—") delay += 95;
@@ -1760,7 +1816,7 @@
           ${escapeHtml(appConfig.finaleMessage)}
         </h2>
         <button onclick="replaySurprise()" class="px-6 py-2.5 rounded-full glass-pill text-rose-100 text-xs font-semibold hover:bg-rose-900/50 active:scale-95 transition">
-          ↻ Replay Surprise
+          ↻ Replay / Redo
         </button>
       `;
       stage.appendChild(wrap);
@@ -2186,9 +2242,10 @@
             try {
               const res = await fetch(cloudSyncUrl, {
                 method: "POST",
-                headers: { "Content-Type": "text/plain" },
+                redirect: "follow",
+                headers: { "Content-Type": "text/plain;charset=utf-8" },
                 body: JSON.stringify({
-                  action: "uploadPhoto",
+                  action: "upload_photo",
                   filename: `maithili_${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, "")}`,
                   base64: dataUrl.split(",")[1],
                   mimeType: file.type || "image/jpeg"
@@ -2283,14 +2340,20 @@
     }
 
     /* --- ADMIN TAB 5: 5TB GOOGLE DRIVE CLOUD SYNC --- */
+    let lastSyncedLabel = "";
+    let syncTestResultHtml = "";
+
     function renderAdminDriveTab(container) {
       const connected = Boolean(cloudSyncUrl);
       container.innerHTML = `
         <div class="glass-card rounded-2xl p-4 space-y-3.5">
           <div class="flex items-center justify-between">
-            <h3 class="text-sm font-semibold text-white">5TB Google Drive Live Sync</h3>
+            <div>
+              <h3 class="text-sm font-semibold text-white">5TB Google Drive Live Sync</h3>
+              ${lastSyncedLabel ? `<p class="text-[10px] text-rose-200/60 mt-0.5">Last synced: ${escapeHtml(lastSyncedLabel)}</p>` : ""}
+            </div>
             <span class="px-2.5 py-0.5 rounded-full text-[10px] font-semibold ${connected ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30' : 'bg-white/10 text-rose-200/70'}">
-              ${connected ? "Connected" : "Not Connected"}
+              ${connected ? "Configured" : "Not Set"}
             </span>
           </div>
           <div>
@@ -2298,20 +2361,39 @@
             <input id="admSyncUrl" type="text" value="${escapeAttr(cloudSyncUrl)}" placeholder="https://script.google.com/macros/s/.../exec"
               class="w-full rounded-xl bg-black/50 border border-white/10 px-3 py-2 text-xs text-white focus:border-rose-400 focus:outline-none" />
           </div>
-          <div class="grid grid-cols-2 gap-2">
-            <button onclick="saveSyncUrlAndPush()" class="py-2 rounded-xl bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold">Push Config to Drive</button>
-            <button onclick="saveSyncUrlAndPull()" class="py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold">Pull Latest from Drive</button>
-          </div>
-          <button onclick="copyShareLinkForMaithili()" class="w-full py-2.5 rounded-xl bg-amber-500/20 border border-amber-300/35 text-amber-100 text-xs font-semibold hover:bg-amber-500/30 transition">
-            🔗 Copy Live Share Link for Maithili
+
+          <button onclick="runCloudSyncDiagnostic()" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-600 hover:to-teal-600 text-white text-xs font-semibold shadow-lg active:scale-[0.98] transition">
+            ⚡ Test Cloud Sync
           </button>
+
+          <div id="syncDiagnosticBox">${syncTestResultHtml}</div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <button onclick="saveSyncUrlAndPush()" class="py-2 rounded-xl bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold">Push to Cloud</button>
+            <button onclick="saveSyncUrlAndPull()" class="py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold">Pull from Cloud</button>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <button onclick="copyConfigLine()" class="py-2 rounded-xl bg-white/5 border border-white/10 text-rose-100 text-[11px] font-semibold hover:bg-white/10 transition">
+              📋 Copy Config Line
+            </button>
+            <button onclick="copyShareLinkForMaithili()" class="py-2 rounded-xl bg-amber-500/20 border border-amber-300/35 text-amber-100 text-[11px] font-semibold hover:bg-amber-500/30 transition">
+              🔗 Copy Share Link
+            </button>
+          </div>
         </div>
 
         <div class="glass-card rounded-2xl p-4 space-y-2.5">
           <div class="flex items-center justify-between">
-            <h4 class="text-xs font-semibold text-amber-200">Google Apps Script (Full-Res =s0 Sync)</h4>
+            <h4 class="text-xs font-semibold text-amber-200">Google Apps Script (Code.gs)</h4>
             <button onclick="copyAppsScriptCode()" class="px-3 py-1 rounded-lg bg-rose-700 text-white text-[11px] font-semibold">Copy Code.gs</button>
           </div>
+          <p class="text-[10px] text-rose-200/70 leading-relaxed">
+            1. Open <span class="text-white">script.google.com</span> → New Project → paste Code.gs → Save.<br/>
+            2. Click <span class="text-white">Deploy → New deployment → Web app</span>.<br/>
+            3. Set <span class="text-white">Execute as: Me</span> and <span class="text-white">Who has access: Anyone</span>.<br/>
+            4. Copy the <span class="text-white">/exec</span> URL, paste it above, and tap <span class="text-emerald-300">Test Cloud Sync</span>.
+          </p>
           <pre class="text-[10px] bg-black/70 p-3 rounded-xl overflow-x-auto text-rose-100/85 border border-white/10 max-h-56">${escapeHtml(APPS_SCRIPT_TEMPLATE)}</pre>
         </div>
       `;
@@ -2343,34 +2425,110 @@
     }
 
     /* =========================================================================
-       9. 5TB GOOGLE DRIVE LIVE SYNC ENGINE
+       9. 5TB GOOGLE DRIVE LIVE SYNC ENGINE (CORS-SAFE, LOCKED STATE FILE)
        ========================================================================= */
+    function readAndSaveSyncUrlInput() {
+      const input = document.getElementById("admSyncUrl");
+      if (input) {
+        cloudSyncUrl = input.value.trim();
+        try { localStorage.setItem(STORAGE_SYNC_URL_KEY, cloudSyncUrl); } catch (e) {}
+      }
+      return cloudSyncUrl;
+    }
+
+    async function runCloudSyncDiagnostic() {
+      const url = readAndSaveSyncUrlInput();
+      const box = document.getElementById("syncDiagnosticBox");
+      if (!box) return;
+
+      if (!url || !url.startsWith("https://script.google.com/") || !url.endsWith("/exec")) {
+        syncTestResultHtml = `
+          <div class="p-3 rounded-xl bg-rose-950/70 border border-rose-500/40 text-[11px] text-rose-100 space-y-1">
+            <p class="font-semibold text-rose-300">✕ Invalid URL format</p>
+            <p>Must start with <code>https://script.google.com/</code> and end with <code>/exec</code> (not <code>/dev</code>).</p>
+          </div>`;
+        box.innerHTML = syncTestResultHtml;
+        return;
+      }
+
+      box.innerHTML = `<div class="p-3 rounded-xl bg-black/50 border border-white/10 text-[11px] text-amber-200">Running 2-step live diagnostic (GET + POST)...</div>`;
+
+      try {
+        // Step 1: GET ping
+        const t0 = performance.now();
+        const getRes = await fetch(`${url}?action=ping&t=${Date.now()}`, { redirect: "follow" });
+        const getJson = await getRes.json();
+        const getMs = Math.round(performance.now() - t0);
+        if (!getJson || !getJson.ok) throw new Error("GET ping returned invalid JSON");
+
+        // Step 2: POST ping (CORS-safe text/plain;charset=utf-8)
+        const t1 = performance.now();
+        const postRes = await fetch(url, {
+          method: "POST",
+          redirect: "follow",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "ping" })
+        });
+        const postJson = await postRes.json();
+        const postMs = Math.round(performance.now() - t1);
+        if (!postJson || !postJson.ok) throw new Error("POST ping returned invalid JSON");
+
+        lastSyncedLabel = new Date().toLocaleTimeString();
+        syncTestResultHtml = `
+          <div class="p-3 rounded-xl bg-emerald-950/60 border border-emerald-400/40 text-[11px] text-emerald-100 space-y-1">
+            <p class="font-semibold text-emerald-300">✓ Cloud Sync is Working!</p>
+            <p>GET latency: <b>${getMs}ms</b> • POST write latency: <b>${postMs}ms</b></p>
+            <p>Drive Vault: <b>${escapeHtml(getJson.folder || "Maithili_Birthday_Vault")}</b></p>
+          </div>`;
+        box.innerHTML = syncTestResultHtml;
+        showToast("Cloud Sync OK ✓");
+      } catch (err) {
+        syncTestResultHtml = `
+          <div class="p-3 rounded-xl bg-rose-950/70 border border-rose-500/40 text-[11px] text-rose-100 space-y-1">
+            <p class="font-semibold text-rose-300">✕ Cloud Sync Failed</p>
+            <p class="opacity-85">${escapeHtml(err.message || String(err))}</p>
+            <p class="pt-1 text-amber-200/90">Fix: Deploy as Web App → Execute as: <b>Me</b> → Who has access: <b>Anyone</b>. Then copy the new <b>/exec</b> URL.</p>
+          </div>`;
+        box.innerHTML = syncTestResultHtml;
+      }
+    }
+
     async function pushConfigToCloud(silent = false) {
       if (!cloudSyncUrl) return;
       try {
-        await fetch(cloudSyncUrl, {
+        const res = await fetch(cloudSyncUrl, {
           method: "POST",
-          headers: { "Content-Type": "text/plain" },
-          body: JSON.stringify({ action: "saveConfig", config: appConfig })
+          redirect: "follow",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "save_state", config: appConfig })
         });
-        if (!silent) showToast("Pushed to 5TB Drive ✓");
+        const json = await res.json();
+        if (json && json.ok) {
+          lastSyncedLabel = new Date().toLocaleTimeString();
+          if (!silent) showToast("Pushed to 5TB Drive ✓");
+        }
       } catch (e) {
-        if (!silent) showToast("Sync failed — verify Web App URL");
+        if (!silent) showToast("Sync failed — run Test Cloud Sync");
       }
     }
 
     async function pullConfigFromCloud(silent = false) {
       if (!cloudSyncUrl) return;
       try {
-        const res = await fetch(`${cloudSyncUrl}?action=getConfig`);
+        const res = await fetch(`${cloudSyncUrl}?action=get&t=${Date.now()}`, { redirect: "follow" });
         const json = await res.json();
         if (json && json.config) {
           appConfig = { ...DEFAULT_CONFIG, ...json.config };
           saveConfigLocal();
-          if (!silent) {
-            showToast("Pulled latest from Drive ✓");
-            determineInitialPhase();
-          }
+          lastSyncedLabel = new Date().toLocaleTimeString();
+        }
+        if (json && Array.isArray(json.answers)) {
+          appAnswers = json.answers;
+          saveAnswersLocal();
+        }
+        if (!silent) {
+          showToast("Pulled latest from Drive ✓");
+          determineInitialPhase();
         }
       } catch (e) {
         if (!silent) showToast("Could not pull from Drive");
@@ -2382,8 +2540,9 @@
       try {
         await fetch(cloudSyncUrl, {
           method: "POST",
-          headers: { "Content-Type": "text/plain" },
-          body: JSON.stringify({ action: "saveAnswer", entry })
+          redirect: "follow",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "submit_answer", entry })
         });
       } catch (e) {}
     }
@@ -2391,7 +2550,7 @@
     async function pullAnswersFromCloud() {
       if (!cloudSyncUrl) { showToast("Connect Google Drive first"); return; }
       try {
-        const res = await fetch(`${cloudSyncUrl}?action=getAnswers`);
+        const res = await fetch(`${cloudSyncUrl}?action=get&t=${Date.now()}`, { redirect: "follow" });
         const json = await res.json();
         if (json && Array.isArray(json.answers)) {
           appAnswers = json.answers;
@@ -2405,23 +2564,21 @@
     }
 
     function saveSyncUrlAndPush() {
-      const input = document.getElementById("admSyncUrl");
-      if (input) {
-        cloudSyncUrl = input.value.trim();
-        localStorage.setItem(STORAGE_SYNC_URL_KEY, cloudSyncUrl);
-      }
+      readAndSaveSyncUrlInput();
       pushConfigToCloud(false);
       renderAdminTabContent();
     }
 
     function saveSyncUrlAndPull() {
-      const input = document.getElementById("admSyncUrl");
-      if (input) {
-        cloudSyncUrl = input.value.trim();
-        localStorage.setItem(STORAGE_SYNC_URL_KEY, cloudSyncUrl);
-      }
+      readAndSaveSyncUrlInput();
       pullConfigFromCloud(false);
       renderAdminTabContent();
+    }
+
+    function copyConfigLine() {
+      const url = readAndSaveSyncUrlInput();
+      copyTextToClipboard(`const DEFAULT_CLOUD_SYNC_URL = "${url}";`);
+      showToast("Config line copied ✓");
     }
 
     function copyShareLinkForMaithili() {
@@ -2437,61 +2594,84 @@
     }
 
     const APPS_SCRIPT_TEMPLATE = `const FOLDER_NAME = "Maithili_Birthday_Vault";
+const STATE_FILE = "maithili_birthday_state.json";
 
 function getFolder() {
   const folders = DriveApp.getFoldersByName(FOLDER_NAME);
   return folders.hasNext() ? folders.next() : DriveApp.createFolder(FOLDER_NAME);
 }
 
-function getOrCreateJson(folder, name, fallback) {
-  const files = folder.getFilesByName(name);
-  if (files.hasNext()) return JSON.parse(files.next().getBlob().getDataAsString());
-  return fallback;
+function readState(folder) {
+  const files = folder.getFilesByName(STATE_FILE);
+  if (files.hasNext()) {
+    try { return JSON.parse(files.next().getBlob().getDataAsString()); } catch (e) {}
+  }
+  return { config: null, answers: [] };
 }
 
-function writeJson(folder, name, obj) {
-  const files = folder.getFilesByName(name);
-  const content = JSON.stringify(obj, null, 2);
+function writeState(folder, state) {
+  const files = folder.getFilesByName(STATE_FILE);
+  const content = JSON.stringify(state);
   if (files.hasNext()) files.next().setContent(content);
-  else folder.createFile(name, content, MimeType.PLAIN_TEXT);
+  else folder.createFile(STATE_FILE, content, MimeType.PLAIN_TEXT);
+}
+
+function jsonOut(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
 }
 
 function doGet(e) {
-  const action = (e.parameter && e.parameter.action) || "getConfig";
+  const action = (e && e.parameter && e.parameter.action) || "get";
   const folder = getFolder();
-  let result = {};
-  if (action === "getConfig") {
-    result = { config: getOrCreateJson(folder, "birthday_config.json", null) };
-  } else if (action === "getAnswers") {
-    result = { answers: getOrCreateJson(folder, "birthday_answers.json", []) };
+  if (action === "ping") {
+    return jsonOut({ ok: true, folder: FOLDER_NAME, time: Date.now() });
   }
-  return ContentService.createTextOutput(JSON.stringify(result))
-    .setMimeType(ContentService.MimeType.JSON);
+  const state = readState(folder);
+  return jsonOut({ ok: true, config: state.config, answers: state.answers || [] });
 }
 
 function doPost(e) {
-  const data = JSON.parse(e.postData.contents);
-  const folder = getFolder();
-  let result = { ok: true };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const data = JSON.parse(e.postData.contents || "{}");
+    const folder = getFolder();
 
-  if (data.action === "saveConfig") {
-    writeJson(folder, "birthday_config.json", data.config);
-  } else if (data.action === "saveAnswer") {
-    const list = getOrCreateJson(folder, "birthday_answers.json", []);
-    const idx = list.findIndex(x => x.cardId === data.entry.cardId);
-    if (idx >= 0) list[idx] = data.entry;
-    else list.push(data.entry);
-    writeJson(folder, "birthday_answers.json", list);
-  } else if (data.action === "uploadPhoto") {
-    const bytes = Utilities.base64Decode(data.base64);
-    const blob = Utilities.newBlob(bytes, data.mimeType || "image/jpeg", data.filename);
-    const file = folder.createFile(blob);
-    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-    result.url = "https://lh3.googleusercontent.com/d/" + file.getId() + "=s0";
+    if (data.action === "ping") {
+      return jsonOut({ ok: true, folder: FOLDER_NAME, write: true });
+    }
+
+    if (data.action === "save_state") {
+      const state = readState(folder);
+      state.config = data.config;
+      writeState(folder, state);
+      return jsonOut({ ok: true });
+    }
+
+    if (data.action === "submit_answer") {
+      const state = readState(folder);
+      const list = Array.isArray(state.answers) ? state.answers : [];
+      const idx = list.findIndex(x => x.cardId === data.entry.cardId);
+      if (idx >= 0) list[idx] = data.entry;
+      else list.push(data.entry);
+      state.answers = list;
+      writeState(folder, state);
+      return jsonOut({ ok: true });
+    }
+
+    if (data.action === "upload_photo") {
+      const bytes = Utilities.base64Decode(data.base64);
+      const blob = Utilities.newBlob(bytes, data.mimeType || "image/jpeg", data.filename || ("photo_" + Date.now() + ".jpg"));
+      const file = folder.createFile(blob);
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      return jsonOut({ ok: true, url: "https://lh3.googleusercontent.com/d/" + file.getId() + "=s0" });
+    }
+
+    return jsonOut({ ok: false, error: "Unknown action" });
+  } finally {
+    lock.releaseLock();
   }
-
-  return ContentService.createTextOutput(JSON.stringify(result))
-    .setMimeType(ContentService.MimeType.JSON);
 }`;
 
     /* =========================================================================
